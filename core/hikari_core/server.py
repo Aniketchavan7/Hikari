@@ -11,12 +11,14 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import re
 import time
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
@@ -36,7 +38,17 @@ from .proactive import POLL_S, Proactive, idle_seconds, instruction
 from .prompt import cache_window, system_prompt
 from .protocol import PAYLOADS, PROTOCOL_VERSION
 from .replay import Recording, ReplayTurn
-from .tools import Call, Detected, countdown_reply, detect, installed_apps, label, needs_app_lookup, open_app
+from .tools import (
+    Call,
+    Detected,
+    countdown_reply,
+    detect,
+    format_remaining,
+    installed_apps,
+    label,
+    needs_app_lookup,
+    open_app,
+)
 from .turns import TurnDetector, build_detector_factory
 from .voicelab import VoiceLab
 
@@ -118,6 +130,22 @@ class _PendingConfirm:
     deadline: float = 0.0  # monotonic seconds; once past, the request is expired for good
 
 
+@dataclass
+class RunningTimer:
+    id: str
+    label: str
+    seconds: int
+    ends_at: float  # wall-clock epoch seconds (time.time()) so timers survive a core restart
+    task: asyncio.Task
+
+
+def _timers_path(cfg: Config) -> Path | None:
+    """Persist running timers next to the memory database, never in mock/replay/no-memory modes."""
+    if not cfg.memory or cfg.engines == "mock" or cfg.replay_turn is not None or cfg.memory_db == ":memory:":
+        return None
+    return Path(cfg.memory_db).with_name("timers.json")
+
+
 class Hub:
     def __init__(self, cfg: Config, engines: Engines, recording: Recording | None = None) -> None:
         self.cfg = cfg
@@ -145,7 +173,9 @@ class Hub:
         # Agent tools (tools.py): calls waiting for the user's yes in the app, running timers, background tool work.
         self._confirms: dict[str, _PendingConfirm] = {}
         self._confirm_seq = 0
-        self._timers: dict[str, asyncio.Task] = {}
+        self._timers: dict[str, RunningTimer] = {}
+        self._timers_path: Path | None = _timers_path(cfg)
+        self._missed_timers: list[dict] = []
         self._tool_tasks: set[asyncio.Task] = set()
         # She speaks first now and then (proactive.py): a welcome back, a check-in after a long quiet.
         self.proactive = Proactive(time.monotonic())
@@ -457,6 +487,9 @@ class Hub:
                 )
         for status in getattr(self.engines.llm, "statuses", lambda: [])():
             await self.send(client, "provider.status", status)
+        if client.role == "ui" and self._missed_timers:
+            missed, self._missed_timers = self._missed_timers, []
+            self._spawn(self._announce_missed_timers(missed, client))
 
     async def on_audio(self, client: Client, p) -> None:
         if not p.pushToTalk:
@@ -708,6 +741,10 @@ class Hub:
                 result = await self._run_tool(call, requester, turn_id)
                 if result is None:
                     found.notes = ["(The requested tool failed. Tell them it did not run.)"]
+                elif call.tool == "timer.status":
+                    found.notes = [self._timer_status_note(result)]
+                elif call.tool == "timer.cancel":
+                    found.notes = [self._timer_cancel_note(result)]
             else:
                 self._confirm_seq += 1
                 self._confirms[call.call_id] = _PendingConfirm(
@@ -718,6 +755,123 @@ class Hub:
         if found.asks_delay and requester and requester.role == "ui":
             requester.pending_delay = self.character.id, time.monotonic() + 90, " ".join(text.split())[:100]
         return found
+
+    def _timer_summary_dict(self, timer: RunningTimer, now: float) -> dict:
+        return {
+            "timerId": timer.id,
+            "label": timer.label,
+            "seconds": timer.seconds,
+            "endsAt": timer.ends_at,
+            "remainingSeconds": max(0, int(round(timer.ends_at - now))),
+        }
+
+    def _match_timers(self, seconds: int | None, target_label: str | None) -> list[RunningTimer]:
+        timers = list(self._timers.values())
+        if seconds is not None:
+            timers = [t for t in timers if t.seconds == seconds]
+        if target_label:
+            needle = target_label.lower().strip()
+            timers = [t for t in timers if needle in t.label.lower()]
+        return timers
+
+    def _timer_status_note(self, result: dict) -> str:
+        timers = result.get("timers") or []
+        if result.get("total", 0) == 0:
+            return "(They asked about a timer, but none is running. Tell them briefly.)"
+        if not timers:
+            return "(No running timer matched what they asked about. Tell them briefly.)"
+        desc = ", ".join(
+            f"{label(t['seconds'])} timer"
+            + (f" ({t['label']})" if t.get("label") else "")
+            + f": {format_remaining(t['remainingSeconds'])} left"
+            for t in timers
+        )
+        return f"(Running timers: {desc}. Answer from these exact remaining times.)"
+
+    def _timer_cancel_note(self, result: dict) -> str:
+        if result.get("ambiguous"):
+            opts = ", ".join(
+                f"{label(t['seconds'])} timer" + (f" ({t['label']})" if t.get("label") else "")
+                for t in result.get("matches") or []
+            )
+            return f"(More than one timer matched: {opts}. Nothing was cancelled; ask which one they mean.)"
+        if result.get("notFound"):
+            return "(No running timer matched what they asked to cancel. Nothing was cancelled; tell them briefly.)"
+        if result.get("cancelled"):
+            return "(You cancelled the requested timer(s). Say so in a few words.)"
+        return "(They asked you to cancel a timer, but none is running. Tell them briefly.)"
+
+    def _save_timers(self) -> None:
+        if self._timers_path is None:
+            return
+        try:
+            self._timers_path.parent.mkdir(parents=True, exist_ok=True)
+            data = [
+                {"id": t.id, "label": t.label, "seconds": t.seconds, "ends_at": t.ends_at}
+                for t in self._timers.values()
+            ]
+            tmp = self._timers_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._timers_path)
+        except OSError as e:
+            log.warning("failed to save timers: %s", e)
+
+    def restore_timers(self) -> None:
+        """Reload timers persisted before a core restart; queue missed ones to be announced once."""
+        if self._timers_path is None or not self._timers_path.exists():
+            return
+        try:
+            raw = json.loads(self._timers_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            log.warning("failed to load saved timers: %s", e)
+            return
+        if not isinstance(raw, list):
+            return
+        now = time.time()
+        missed: list[dict] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            timer_id = str(entry.get("id") or f"c-{uuid.uuid4().hex[:10]}")
+            seconds = int(entry.get("seconds") or 0)
+            ends_at = float(entry.get("ends_at") or 0.0)
+            subject = str(entry.get("label") or "")
+            if seconds <= 0 or ends_at <= 0:
+                continue
+            remaining = ends_at - now
+            if remaining <= 0:
+                missed.append({"id": timer_id, "label": subject, "seconds": seconds, "ends_at": ends_at})
+                continue
+            task = self._spawn(self._ring(timer_id, seconds, subject, remaining, None))
+            self._timers[timer_id] = RunningTimer(
+                id=timer_id, label=subject, seconds=seconds, ends_at=ends_at, task=task
+            )
+        self._missed_timers.extend(missed)
+        # Write back immediately so missed timers are never announced again on a future restart.
+        self._save_timers()
+
+    async def _announce_missed_timers(self, missed: list[dict], requester: Client | None) -> None:
+        waited = 0.0
+        while self.turn_task and not self.turn_task.done() and waited < self.RING_WAIT_S:
+            await asyncio.sleep(0.5)
+            waited += 0.5
+        lang = self.cfg.language if self.cfg.language != "auto" else self.heard_language
+        descriptions = [f"{label(t['seconds'])} timer" + (f" ({t['label']})" if t.get("label") else "") for t in missed]
+        joined = ", ".join(descriptions)
+        if lang in {"hi", "hinglish"}:
+            message = f"जब मैं बंद थी तब आपका {joined} पूरा हो गया था।"
+        elif len(missed) == 1:
+            message = f"Your {joined} ended while I was restarting."
+        else:
+            message = f"Your timers ended while I was restarting: {joined}."
+        still_here = requester if requester in self.clients.values() else None
+        await self.start_turn(
+            still_here,
+            "text",
+            text=f"(While you were restarting, the following timer(s) ended: {joined}. Tell them once, briefly.)",
+            own=True,
+            announcement=message,
+        )
 
     def on_tool_confirm(self, call_id: str, approved: bool) -> None:
         """The user answered a confirm dialog; "*" (the panic hotkey) refuses everything still waiting.
@@ -779,14 +933,62 @@ class Hub:
                     await open_app(call.args["app"])
                     result: dict = {"opened": call.args["app"]}
                 case "timer.set":
-                    self._timers[call.call_id] = self._spawn(self._ring(call, requester))
-                    result = {"timerId": call.call_id, "seconds": call.args["seconds"]}
+                    seconds = int(call.args["seconds"])
+                    subject = str(call.args.get("label") or "")
+                    ends_at = time.time() + seconds
+                    task = self._spawn(self._ring(call.call_id, seconds, subject, float(seconds), requester))
+                    self._timers[call.call_id] = RunningTimer(
+                        id=call.call_id, label=subject, seconds=seconds, ends_at=ends_at, task=task
+                    )
+                    self._save_timers()
+                    result = {
+                        "timerId": call.call_id,
+                        "seconds": seconds,
+                        **({"label": subject} if subject else {}),
+                        "endsAt": ends_at,
+                    }
+                case "timer.status":
+                    now = time.time()
+                    matched = self._match_timers(call.args.get("seconds"), call.args.get("label"))
+                    result = {
+                        "timers": [self._timer_summary_dict(t, now) for t in matched],
+                        "total": len(self._timers),
+                        "matched": len(matched),
+                    }
                 case "timer.cancel":
-                    n = len(self._timers)
-                    for t in self._timers.values():
-                        t.cancel()
-                    self._timers.clear()
-                    result = {"cancelled": n}
+                    now = time.time()
+                    if not self._timers:
+                        result = {"cancelled": 0, "remaining": 0}
+                    elif call.args.get("all"):
+                        cancelled = [self._timer_summary_dict(t, now) for t in self._timers.values()]
+                        for t in self._timers.values():
+                            t.task.cancel()
+                        self._timers.clear()
+                        self._save_timers()
+                        result = {"cancelled": len(cancelled), "remaining": 0, "cancelledTimers": cancelled}
+                    else:
+                        target_seconds = call.args.get("seconds")
+                        target_label = call.args.get("label")
+                        matches = self._match_timers(target_seconds, target_label)
+                        if len(matches) == 0:
+                            result = {"cancelled": 0, "notFound": True, "remaining": len(self._timers)}
+                        elif len(matches) > 1:
+                            result = {
+                                "cancelled": 0,
+                                "ambiguous": True,
+                                "remaining": len(self._timers),
+                                "matches": [self._timer_summary_dict(t, now) for t in matches],
+                            }
+                        else:
+                            chosen = matches[0]
+                            chosen.task.cancel()
+                            self._timers.pop(chosen.id, None)
+                            self._save_timers()
+                            result = {
+                                "cancelled": 1,
+                                "remaining": len(self._timers),
+                                "cancelledTimers": [self._timer_summary_dict(chosen, now)],
+                            }
                 case _:
                     raise ValueError(f"unknown tool {call.tool}")
         except Exception as e:  # noqa: BLE001 — reported to the app, never raised into the turn
@@ -798,26 +1000,26 @@ class Hub:
         await self.broadcast("tool.result", {"callId": call.call_id, "ok": True, "result": result}, requester, turn_id)
         return result
 
-    async def _ring(self, call: Call, requester: Client | None) -> None:
+    async def _ring(self, timer_id: str, seconds: int, subject: str, delay_s: float, requester: Client | None) -> None:
         """A timer went off: she tells the user herself, in a turn of her own (after any reply in progress)."""
-        await asyncio.sleep(call.args["seconds"])
-        self._timers.pop(call.call_id, None)
+        await asyncio.sleep(max(0.0, delay_s))
+        self._timers.pop(timer_id, None)
+        self._save_timers()
         waited = 0.0
         while self.turn_task and not self.turn_task.done() and waited < self.RING_WAIT_S:
             await asyncio.sleep(0.5)
             waited += 0.5
-        subject = call.args.get("label", "")
         about = f" to {subject}" if subject else ""
         lang = self.cfg.language if self.cfg.language != "auto" else self.heard_language
         message = "समय पूरा हो गया।" if lang in {"hi", "hinglish"} else "Time’s up!"
         if subject:
             message += " " + subject
-        log.info("timer %s rang", call.call_id)
+        log.info("timer %s rang", timer_id)
         still_here = requester if requester in self.clients.values() else None
         await self.start_turn(
             still_here,
             "text",
-            text=f"(Your {label(call.args['seconds'])} timer{about} just went off: the time they asked for is up. "
+            text=f"(Your {label(seconds)} timer{about} just went off: the time they asked for is up. "
             "Tell them now, in a sentence or two, in character.)",
             own=True,
             announcement=message,
@@ -1075,6 +1277,7 @@ def create_app(cfg: Config, engines: Engines | None = None, warmup: bool = True)
         watchdog = asyncio.create_task(hub.open_mic_watchdog())
         release = asyncio.create_task(hub.release_idle())
         index = asyncio.create_task(hub.index_memory()) if hub.memory and hub.memory.embed else None
+        hub.restore_timers()
         if cfg.proactive and recording is None:
             hub._proactive_task = asyncio.create_task(hub.proactive_loop())
         yield

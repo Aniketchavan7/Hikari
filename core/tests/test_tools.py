@@ -401,18 +401,22 @@ def test_timer_recognition_and_negation():
         ("timer.set", "read", {"seconds": 120, "label": "open Safari"})
     ]
     for text in (
-        "5 minute ka timer band karo",
-        "5 minute ka timer cancel karo",
         "timer band karo",
         "timer band kar do",
         "timer cancel karo",
         "timer stop karo",
         "टाइमर बंद करो",
         "टाइमर कैंसल करो",
-        "cancel my 5 minute timer",
     ):
         found, notes = calls(text, timers=1)
         assert found == [("timer.cancel", "read", {})] and "cancelled" in notes[0], text
+    for text in (
+        "5 minute ka timer band karo",
+        "5 minute ka timer cancel karo",
+        "cancel my 5 minute timer",
+    ):
+        found, notes = calls(text, timers=1)
+        assert found == [("timer.cancel", "read", {"seconds": 300})] and "cancelled" in notes[0], text
     for text in (
         "Don't cancel my timer",
         "don’t set a 5 minute timer",
@@ -425,6 +429,164 @@ def test_timer_recognition_and_negation():
         "timer stop ho gaya",
     ):
         assert not calls(text, timers=1)[0], text
+
+
+def test_timer_status_queries_never_start_a_timer():
+    for text, expected_args in (
+        ("how much time is left on my 10 minute timer", {"seconds": 600}),
+        ("is my 10 minute timer still running?", {"seconds": 600}),
+        ("How much time is left on the timer?", {}),
+        ("how long is left on my tea timer?", {"label": "tea"}),
+        ("are any timers running?", {}),
+        ("10 minute wale timer mein kitna time bacha hai", {"seconds": 600}),
+        ("timer mein kitna time bacha hai?", {}),
+        ("mera 5 minute ka timer chal raha hai kya?", {"seconds": 300}),
+        ("टाइमर में कितना समय बचा है?", {}),
+        ("10 मिनट के टाइमर में कितना समय बचा है?", {"seconds": 600}),
+        ("क्या मेरा टाइमर अभी चल रहा है?", {}),
+    ):
+        found, _ = calls(text, timers=1)
+        assert found == [("timer.status", "read", expected_args)], f"{text!r} -> {found!r}"
+
+
+def test_hub_timer_status_and_targeted_cancel(monkeypatch, assert_valid):
+    app, llm = hub_app(monkeypatch, [])
+    frames: list[dict] = []
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        ws.send_json(env("hello", {"role": "ui", "protocolVersion": PROTOCOL_VERSION}))
+        ws.receive_json()
+
+        def ask(message: str):
+            ws.send_json(env("text.in", {"text": message}))
+            start = len(frames)
+            until(ws, lambda f: f["type"] == "tts.end" and f["payload"].get("reason") == "complete", frames)
+            reqs = [f["payload"] for f in frames[start:] if f["type"] == "tool.request"]
+            ress = [f["payload"] for f in frames[start:] if f["type"] == "tool.result"]
+            said = " ".join(f["payload"]["text"] for f in frames[start:] if f["type"] == "tts.chunk")
+            return reqs, ress, said
+
+        ask("set a 5 minute timer")
+        ask("set a 10 minute timer")
+        assert len(app.state.hub._timers) == 2
+
+        # Asking how much time is left never starts another timer and answers right to the minute
+        reqs, ress, said = ask("how much time is left on my 10 minute timer")
+        assert len(reqs) == 1 and reqs[0]["tool"] == "timer.status"
+        assert len(app.state.hub._timers) == 2
+        assert "10 minutes" in said
+
+        # Cancelling the 5-minute timer leaves the 10-minute timer running
+        reqs, ress, said = ask("cancel my 5 minute timer")
+        assert len(reqs) == 1 and reqs[0]["tool"] == "timer.cancel"
+        assert ress[0]["result"]["cancelled"] == 1
+        assert len(app.state.hub._timers) == 1
+        remaining = next(iter(app.state.hub._timers.values()))
+        assert remaining.seconds == 600
+
+        # Two matching timers -> asks which instead of cancelling either
+        ask("remind me in 10 minutes to check the oven")
+        assert len(app.state.hub._timers) == 2
+        reqs, ress, said = ask("cancel my 10 minute timer")
+        assert ress[0]["result"]["cancelled"] == 0 and ress[0]["result"]["ambiguous"] is True
+        assert len(app.state.hub._timers) == 2
+        assert "Which one" in said
+
+        # Cancelling by label removes only the labelled one
+        reqs, ress, said = ask("cancel the timer for oven")
+        assert ress[0]["result"]["cancelled"] == 1
+        assert len(app.state.hub._timers) == 1
+    assert not llm.requests
+    assert_valid(frames)
+
+
+def test_hub_timer_survives_restart_and_announces_missed_once(tmp_path, assert_valid):
+    from hikari_core.server import create_app
+
+    db_path = tmp_path / "memory.sqlite3"
+    timers_file = tmp_path / "timers.json"
+
+    def make_app():
+        return create_app(
+            Config(engines="auto", memory=True, memory_db=str(db_path)),
+            engines=Engines(stt=MockSTT(), llm=Recorder(), tts=MockTTS()),
+            warmup=False,
+        )
+
+    # First hub: set a 2-second timer and shut down before it rings
+    app1 = make_app()
+    frames1: list[dict] = []
+    with TestClient(app1) as client, client.websocket_connect("/ws") as ws:
+        ws.send_json(env("hello", {"role": "ui", "protocolVersion": PROTOCOL_VERSION}))
+        ws.receive_json()
+        ws.send_json(env("text.in", {"text": "set a 2 second timer"}))
+        until(ws, lambda f: f["type"] == "tts.end" and f["payload"].get("reason") == "complete", frames1)
+        assert timers_file.exists()
+
+    # Second hub: starts back up and the timer still rings on time
+    app2 = make_app()
+    frames2: list[dict] = []
+    with TestClient(app2) as client, client.websocket_connect("/ws") as ws:
+        ws.send_json(env("hello", {"role": "ui", "protocolVersion": PROTOCOL_VERSION}))
+        ws.receive_json()
+        until(ws, lambda f: f["type"] == "turn.start", frames2)
+        until(ws, lambda f: f["type"] == "tts.end", frames2)
+    said2 = " ".join(f["payload"]["text"] for f in frames2 if f["type"] == "tts.chunk")
+    assert "Time’s up!" in said2
+    assert not app2.state.hub._timers
+    assert_valid(frames2)
+
+    # Missed timer while core was down: announced once, then cleared from disk
+    timers_file.write_text('[{"id": "c-missed", "label": "tea", "seconds": 300, "ends_at": 1000.0}]', encoding="utf-8")
+    app3 = make_app()
+    frames3: list[dict] = []
+    with TestClient(app3) as client, client.websocket_connect("/ws") as ws:
+        ws.send_json(env("hello", {"role": "ui", "protocolVersion": PROTOCOL_VERSION}))
+        ws.receive_json()
+        until(ws, lambda f: f["type"] == "turn.start", frames3)
+        until(ws, lambda f: f["type"] == "tts.end", frames3)
+    said3 = " ".join(f["payload"]["text"] for f in frames3 if f["type"] == "tts.chunk")
+    assert "ended while I was restarting" in said3 and "tea" in said3
+    assert_valid(frames3)
+
+    # A subsequent restart must not announce the missed timer again
+    app4 = make_app()
+    with TestClient(app4):
+        assert not app4.state.hub._missed_timers
+        assert not app4.state.hub._timers
+
+
+def test_timers_never_write_to_disk_in_mock_replay_or_no_memory_modes(tmp_path):
+    from hikari_core.server import create_app
+
+    for name, cfg in (
+        ("mock", Config(engines="mock", memory=True, memory_db=str(tmp_path / "mock" / "memory.sqlite3"))),
+        ("nomem", Config(engines="auto", memory=False, memory_db=str(tmp_path / "nomem" / "memory.sqlite3"))),
+        (
+            "replay",
+            Config(
+                engines="auto",
+                memory=True,
+                memory_db=str(tmp_path / "replay" / "memory.sqlite3"),
+                replay_turn=tmp_path / "dummy.jsonl",
+            ),
+        ),
+    ):
+        app = (
+            create_app(cfg, engines=Engines(stt=MockSTT(), llm=Recorder(), tts=MockTTS()), warmup=False)
+            if name != "replay"
+            else None
+        )
+        if app is not None:
+            with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+                ws.send_json(env("hello", {"role": "ui", "protocolVersion": PROTOCOL_VERSION}))
+                ws.receive_json()
+                ws.send_json(env("text.in", {"text": "set a 5 minute timer"}))
+                until(ws, lambda f: f["type"] == "tts.end", [])
+            assert not (tmp_path / name / "timers.json").exists(), name
+        else:
+            from hikari_core.server import _timers_path
+
+            assert _timers_path(cfg) is None
 
 
 def test_follow_up_creates_one_countdown_only_for_the_same_client(monkeypatch, assert_valid):
