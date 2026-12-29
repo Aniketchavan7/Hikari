@@ -97,11 +97,12 @@ _CANCEL_TIMER = re.compile(
     r"|\b(?:timer|alarm)s?\s+(?:band|cancel|stop|clear)\s+kar(?:o|do|\s+do)\b",
     re.I,
 )
-_CANCEL_ALL = re.compile(r"\b(?:all|every|sab|sabhi|saare|sare)\b|सारे|सभी", re.I)
+_CANCEL_ALL = re.compile(r"\b(?:all|both|every|sab|sabhi|saare|sare)\b|सारे|सभी", re.I)
 _TIMER_STATUS = re.compile(
     r"(?:"
     r"\b(?:how much time|how long|how many (?:minutes?|mins?|seconds?|secs?|hours?|hrs?)|what(?:'s| is))\s+"
     r"(?:is\s+)?(?:left|remaining)\b.{0,40}\b(?:timer|alarm)s?\b"
+    r"|\b(?:how long|how much time)\s+(?:until|till|before)\b.{0,40}\b(?:timer|alarm)s?\b"
     r"|\b(?:time|minutes?|mins?|seconds?|secs?|hours?|hrs?)\s+(?:left|remaining)\b.{0,40}\b(?:timer|alarm)s?\b"
     r"|\b(?:is|are)\s+(?:my\s+|the\s+|any\s+)?[^.!?]{0,40}\b(?:timer|alarm)s?\s+"
     r"(?:still\s+)?(?:running|going|active|left)\b"
@@ -124,8 +125,8 @@ _TIMER_STATUS = re.compile(
 _LABEL_STOPWORDS = frozenset(
     {
         "a", "an", "the", "my", "our", "this", "that", "one", "running", "active", "current", "remaining",
-        "still", "on", "in", "for", "of", "to", "is", "are", "left", "all", "every", "any", "cancel", "stop",
-        "clear", "turn", "off", "check", "status", "timer", "timers", "alarm", "alarms", "please", "pls",
+        "still", "on", "in", "for", "of", "to", "is", "are", "left", "all", "both", "every", "any", "cancel",
+        "stop", "clear", "turn", "off", "check", "status", "timer", "timers", "alarm", "alarms", "please", "pls",
         "mera", "mere", "meri", "wala", "wale", "wali", "ka", "ki", "ke", "mein", "me", "koi", "abhi",
         "sab", "sabhi", "saare", "sare", "band", "karo", "kar", "do", "kya", "hai", "hain", "chal", "raha",
         "rahi", "rahe", "kitna", "kitni", "kitne", "time", "samay", "waqt", "der", "bacha", "bachi", "bache",
@@ -228,12 +229,22 @@ def format_remaining(remaining_s: float, *, hindi: bool = False, hinglish: bool 
     return " ".join(parts)
 
 
-def _extract_duration(text: str) -> tuple[int | None, str | None]:
-    """Extract a timer duration (in seconds) and optional 'to <what>' label from `text`."""
+def _strip_edge_stopwords(text: str) -> str:
+    """Trim leading/trailing filler words without corrupting internal words like 'water the plants'."""
+    words = text.strip(" .,!?।").split()
+    while words and words[0].lower() in _LABEL_STOPWORDS:
+        words.pop(0)
+    while words and words[-1].lower() in _LABEL_STOPWORDS:
+        words.pop()
+    return " ".join(words)
+
+
+def _extract_duration(text: str) -> tuple[int | None, str | None, tuple[int, int] | None]:
+    """Extract a timer duration (in seconds), optional 'to <what>' label, and matched span from `text`."""
     if m := re.search(
         r"(?<![\d.])(\d{1,6})\s*(सेकंड|मिनट|घंटे|घंटा)\s*(?:का |की |के |वाले |वाला )?(?:टाइमर|अलार्म|बाद याद दिला)", text
     ):
-        return int(m[1]) * {"सेकंड": 1, "मिनट": 60, "घंटे": 3600, "घंटा": 3600}[m[2]], None
+        return int(m[1]) * {"सेकंड": 1, "मिनट": 60, "घंटे": 3600, "घंटा": 3600}[m[2]], None, m.span()
     if m := re.search(
         r"\b(?:(?:timer for|remind me in) )?(\d{1,3})\s*(?:hours?|hrs?) (?:and )?(\d{1,3})\s*min(?:ute)?s?\b",
         text,
@@ -243,24 +254,24 @@ def _extract_duration(text: str) -> tuple[int | None, str | None]:
             what = None
             if tail := re.match(r"\s+to ([^.!?]{1,60})", text[m.end() :], re.I):
                 what = tail[1].strip()
-            return int(m[1]) * 3600 + int(m[2]) * 60, what
-    if _HALF_HOUR.search(text):
-        return 1800, None
+            return int(m[1]) * 3600 + int(m[2]) * 60, what, m.span()
+    if m := _HALF_HOUR.search(text):
+        return 1800, None, m.span()
     for rx in _TIMER:
         if m := rx.search(text):
             what = (m.groupdict().get("what") or "").strip() or None
-            return _seconds(m.group("n"), m.group("unit")), what
+            return _seconds(m.group("n"), m.group("unit")), what, m.span()
     # Also match standalone duration right before "wala/wale/ka/ki/ke timer" or "for X minutes"
     if m := re.search(rf"\b{_N}[\s-]*{_UNIT}\s+(?:(?:wala|wale|wali|ka|ki|ke)\s+)?(?:timer|alarm)s?\b", text, re.I):
-        return _seconds(m.group("n"), m.group("unit")), None
-    return None, None
+        return _seconds(m.group("n"), m.group("unit")), None, m.span()
+    return None, None, None
 
 
 def _extract_timer_target(text: str) -> dict:
     """Extract optional `seconds` and/or `label` filter from a timer status or cancel message."""
     args: dict = {}
-    seconds, what = _extract_duration(text)
-    if seconds is not None and 1 <= seconds <= MAX_TIMER_S:
+    seconds, what, span = _extract_duration(text)
+    if seconds is not None and seconds > 0:
         args["seconds"] = seconds
     if what:
         args["label"] = what
@@ -269,29 +280,33 @@ def _extract_timer_target(text: str) -> dict:
     if m := re.search(r"\b(?:timer|alarm)\s+(?:for|to)\s+([^.!?।]{1,50})", text, re.I):
         cand = m.group(1).strip(" .,!?।")
         if cand and not re.match(rf"^(?:half an? hour|{_N}\s*{_UNIT})\b", cand, re.I):
-            cleaned = " ".join(w for w in cand.split() if w.lower() not in _LABEL_STOPWORDS)
+            cleaned = _strip_edge_stopwords(cand)
             if cleaned:
                 args["label"] = cleaned
                 return args
+    # Remove any already-recognized duration phrase (e.g. "half an hour") before inferring a label.
+    label_text = f"{text[: span[0]]} timer {text[span[1] :]}" if span is not None else text
     # Check "<label> timer" (e.g. "cancel my tea timer", "how long left on the pasta timer")
     if m := re.search(
         r"(?:my|the|for|on|cancel|stop|clear|check|mera|mere|मेरा|मेरे)\s+"
         r"([a-zA-Z\u0900-\u097f][\w\u0900-\u097f -]{0,30}?)\s+"
         r"(?:(?:wala|wale|ka|ki|ke|वाला|वाले|का|की|के)\s+)?(?:timer|alarm|टाइमर|अलार्म)s?\b",
-        text,
+        label_text,
         re.I,
     ):
-        words = [
-            w
-            for w in re.split(r"[\s-]+", m.group(1).strip())
-            if w
-            and w.lower() not in _LABEL_STOPWORDS
-            and not re.fullmatch(r"\d+(?:\.\d+)?", w)
-            and w.lower() not in _NUM_WORDS
-            and not re.fullmatch(_UNIT, w, re.I)
-        ]
-        if words:
-            args["label"] = " ".join(words)
+        cand = _strip_edge_stopwords(m.group(1))
+        if cand:
+            tokens = [w for w in re.split(r"[\s-]+", cand) if w]
+            non_dur = [
+                w
+                for w in tokens
+                if w.lower() not in _LABEL_STOPWORDS
+                and not re.fullmatch(r"\d+(?:\.\d+)?", w)
+                and w.lower() not in _NUM_WORDS
+                and not re.fullmatch(_UNIT, w, re.I)
+            ]
+            if non_dur:
+                args["label"] = cand
     return args
 
 
@@ -316,6 +331,8 @@ def detect(text: str, apps: dict[str, str] | None = None, timers: int = 0) -> De
         return out
     # Timers first: "start a 25 minute timer" is a timer, not an app called "a 25 minute timer".
     seconds, what = None, None
+    # Reminder payloads ("remind me in 5 minutes to check the timer") are labels, never status queries.
+    status_text = re.split(r"\bremind me in\b", text, maxsplit=1, flags=re.I)[0]
     if _CANCEL_TIMER.search(text) or re.search(r"टाइमर (?:बंद|रद्द|कैंसल) कर", text):
         target = _extract_timer_target(text)
         if not target and (_CANCEL_ALL.search(text) or re.search(r"\b(?:timers|alarms)\b", text, re.I)):
@@ -326,7 +343,7 @@ def detect(text: str, apps: dict[str, str] | None = None, timers: int = 0) -> De
             if timers
             else "(They asked you to cancel a timer, but none is running. Tell them briefly.)"
         )
-    elif _TIMER_STATUS.search(text):
+    elif _TIMER_STATUS.search(status_text):
         target = _extract_timer_target(text)
         out.calls.append(Call("timer.status", "read", "Check the running timer(s)", target))
         out.notes.append(
@@ -335,7 +352,7 @@ def detect(text: str, apps: dict[str, str] | None = None, timers: int = 0) -> De
             else "(They asked about a timer, but none is running. Tell them briefly.)"
         )
     else:
-        seconds, what = _extract_duration(text)
+        seconds, what, _ = _extract_duration(text)
         if seconds is not None and not what:
             if m := re.search(r"\b(?:timer|alarm)\s+for\s+([^.!?।]{1,50})", text, re.I):
                 cand = m.group(1).strip(" .,!?।")

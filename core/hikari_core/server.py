@@ -741,10 +741,16 @@ class Hub:
                 result = await self._run_tool(call, requester, turn_id)
                 if result is None:
                     found.notes = ["(The requested tool failed. Tell them it did not run.)"]
-                elif call.tool == "timer.status":
-                    found.notes = [self._timer_status_note(result)]
-                elif call.tool == "timer.cancel":
-                    found.notes = [self._timer_cancel_note(result)]
+                elif call.tool in ("timer.status", "timer.cancel"):
+                    note = (
+                        self._timer_status_note(result)
+                        if call.tool == "timer.status"
+                        else self._timer_cancel_note(result)
+                    )
+                    if len(found.calls) == 1:
+                        found.notes = [note]
+                    else:
+                        found.notes.append(note)
             else:
                 self._confirm_seq += 1
                 self._confirms[call.call_id] = _PendingConfirm(
@@ -809,7 +815,7 @@ class Hub:
             data = [
                 {"id": t.id, "label": t.label, "seconds": t.seconds, "ends_at": t.ends_at}
                 for t in self._timers.values()
-            ]
+            ] + list(self._missed_timers)
             tmp = self._timers_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, self._timers_path)
@@ -847,7 +853,6 @@ class Hub:
                 id=timer_id, label=subject, seconds=seconds, ends_at=ends_at, task=task
             )
         self._missed_timers.extend(missed)
-        # Write back immediately so missed timers are never announced again on a future restart.
         self._save_timers()
 
     async def _announce_missed_timers(self, missed: list[dict], requester: Client | None) -> None:
@@ -855,6 +860,7 @@ class Hub:
         while self.turn_task and not self.turn_task.done() and waited < self.RING_WAIT_S:
             await asyncio.sleep(0.5)
             waited += 0.5
+        self._save_timers()
         lang = self.cfg.language if self.cfg.language != "auto" else self.heard_language
         descriptions = [f"{label(t['seconds'])} timer" + (f" ({t['label']})" if t.get("label") else "") for t in missed]
         joined = ", ".join(descriptions)
@@ -1003,12 +1009,12 @@ class Hub:
     async def _ring(self, timer_id: str, seconds: int, subject: str, delay_s: float, requester: Client | None) -> None:
         """A timer went off: she tells the user herself, in a turn of her own (after any reply in progress)."""
         await asyncio.sleep(max(0.0, delay_s))
-        self._timers.pop(timer_id, None)
-        self._save_timers()
         waited = 0.0
         while self.turn_task and not self.turn_task.done() and waited < self.RING_WAIT_S:
             await asyncio.sleep(0.5)
             waited += 0.5
+        self._timers.pop(timer_id, None)
+        self._save_timers()
         about = f" to {subject}" if subject else ""
         lang = self.cfg.language if self.cfg.language != "auto" else self.heard_language
         message = "समय पूरा हो गया।" if lang in {"hi", "hinglish"} else "Time’s up!"

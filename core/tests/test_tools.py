@@ -434,6 +434,7 @@ def test_timer_recognition_and_negation():
 def test_timer_status_queries_never_start_a_timer():
     for text, expected_args in (
         ("how much time is left on my 10 minute timer", {"seconds": 600}),
+        ("how long until my 10 minute timer goes off?", {"seconds": 600}),
         ("is my 10 minute timer still running?", {"seconds": 600}),
         ("How much time is left on the timer?", {}),
         ("how long is left on my tea timer?", {"label": "tea"}),
@@ -447,6 +448,17 @@ def test_timer_status_queries_never_start_a_timer():
     ):
         found, _ = calls(text, timers=1)
         assert found == [("timer.status", "read", expected_args)], f"{text!r} -> {found!r}"
+
+    # Regression edge cases from review
+    assert calls("cancel my half an hour timer", timers=1)[0] == [("timer.cancel", "read", {"seconds": 1800})]
+    assert calls("cancel both timers", timers=2)[0] == [("timer.cancel", "read", {"all": True})]
+    assert calls("cancel my 25 hour timer", timers=1)[0] == [("timer.cancel", "read", {"seconds": 90000})]
+    assert calls("cancel the timer for water the plants", timers=1)[0] == [
+        ("timer.cancel", "read", {"label": "water the plants"})
+    ]
+    assert calls("remind me in 5 minutes to check the timer", timers=1)[0] == [
+        ("timer.set", "read", {"seconds": 300, "label": "check the timer"})
+    ]
 
 
 def test_hub_timer_status_and_targeted_cancel(monkeypatch, assert_valid):
