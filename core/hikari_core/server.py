@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -828,22 +829,33 @@ class Hub:
             return
         try:
             raw = json.loads(self._timers_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as e:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
             log.warning("failed to load saved timers: %s", e)
             return
         if not isinstance(raw, list):
+            log.warning("ignoring malformed saved timers: expected a JSON list")
             return
         now = time.time()
         missed: list[dict] = []
-        for entry in raw:
+        for idx, entry in enumerate(raw):
             if not isinstance(entry, dict):
+                log.warning("skipping malformed timer entry #%d: expected object", idx)
+                continue
+            try:
+                raw_seconds = entry.get("seconds")
+                raw_ends_at = entry.get("ends_at")
+                if isinstance(raw_seconds, bool) or isinstance(raw_ends_at, bool):
+                    raise TypeError("boolean is not a valid timer number")
+                seconds = int(raw_seconds)
+                ends_at = float(raw_ends_at)
+            except (TypeError, ValueError) as e:
+                log.warning("skipping malformed timer entry #%d: %s", idx, e)
+                continue
+            if not math.isfinite(ends_at) or seconds <= 0 or ends_at <= 0:
+                log.warning("skipping invalid timer entry #%d: seconds=%r ends_at=%r", idx, seconds, ends_at)
                 continue
             timer_id = str(entry.get("id") or f"c-{uuid.uuid4().hex[:10]}")
-            seconds = int(entry.get("seconds") or 0)
-            ends_at = float(entry.get("ends_at") or 0.0)
             subject = str(entry.get("label") or "")
-            if seconds <= 0 or ends_at <= 0:
-                continue
             remaining = ends_at - now
             if remaining <= 0:
                 missed.append({"id": timer_id, "label": subject, "seconds": seconds, "ends_at": ends_at})

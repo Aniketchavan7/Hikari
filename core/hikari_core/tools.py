@@ -98,16 +98,37 @@ _CANCEL_TIMER = re.compile(
     re.I,
 )
 _CANCEL_ALL = re.compile(r"\b(?:all|both|every|sab|sabhi|saare|sare)\b|सारे|सभी", re.I)
+_MENTIONS_TIMER = re.compile(r"\b(?:timer|alarm)s?\b|टाइमर|अलार्म", re.I)
+_SET_TIMER_INTENT = re.compile(
+    r"(?:"
+    r"\b(?:set|start|create|add|put|make|schedule|begin)\s+(?:me\s+|up\s+|on\s+)?"
+    r"(?:a\s+|an\s+|another\s+|new\s+)?(?:[\w\s-]{0,30}\s+)?(?:timer|alarm)\b"
+    r"|\bremind me in\b"
+    r"|\b(?:timer|alarm)\s+(?:laga(?:o|\s+do)?|set\s+kar(?:o|\s+do)?|shuru\s+kar(?:o|\s+do)?|chalu\s+kar(?:o|\s+do)?)\b"
+    r"|(?:टाइमर|अलार्म)\s*(?:लगा(?:ओ|\s*दो)?|सेट\s*कर(?:ो|\s*दो)?|शुरू\s*कर(?:ो|\s*दो)?|चालू\s*कर(?:ो|\s*दो)?)"
+    r"|बाद याद दिला"
+    r")",
+    re.I,
+)
+_TIMER_QUESTION = re.compile(
+    r"(?:"
+    r"\b(?:how|what(?:'s)?|when(?:'s)?|which|where|is|are|does|has|have|will|any)\b"
+    r"|\b(?:kitna|kitni|kitne|kab|kya|kaun|konsa|konsi|koi|bacha|bachi|bache|baaki|baki|khatam)\b"
+    r"|(?:कितना|कितनी|कितने|कब|क्या|कौन|कोई|बाकी|बचा|बची|बचे|खत्म|पूरा)"
+    r"|\?"
+    r")",
+    re.I,
+)
 _TIMER_STATUS = re.compile(
     r"(?:"
     r"\b(?:how much time|how long|how many (?:minutes?|mins?|seconds?|secs?|hours?|hrs?)|what(?:'s| is))\s+"
-    r"(?:is\s+)?(?:left|remaining)\b.{0,40}\b(?:timer|alarm)s?\b"
+    r"(?:is\s+|are\s+)?(?:left|remaining)\b.{0,40}\b(?:timer|alarm)s?\b"
     r"|\b(?:how long|how much time)\s+(?:until|till|before)\b.{0,40}\b(?:timer|alarm)s?\b"
     r"|\b(?:time|minutes?|mins?|seconds?|secs?|hours?|hrs?)\s+(?:left|remaining)\b.{0,40}\b(?:timer|alarm)s?\b"
     r"|\b(?:is|are)\s+(?:my\s+|the\s+|any\s+)?[^.!?]{0,40}\b(?:timer|alarm)s?\s+"
     r"(?:still\s+)?(?:running|going|active|left)\b"
     r"|\b(?:what|which|any)\s+(?:timers?|alarms?)\s+(?:are\s+)?(?:running|active|set|left)\b"
-    r"|\b(?:check|status of)\s+(?:my\s+|the\s+)?[^.!?]{0,30}\b(?:timer|alarm)s?\b"
+    r"|(?:(?<!\bto )\bcheck|\bstatus of)\s+(?:my\s+|the\s+)?[^.!?]{0,30}\b(?:timer|alarm)s?\b"
     r"|\b(?:timer|alarm)s?\s+status\b"
     r"|\b(?:timer|alarm)s?\b.{0,30}\b(?:kitna|kitni|kitne)\s+"
     r"(?:time|samay|waqt|der|min(?:ute)?s?|sec(?:ond)?s?|ghante?)\s+(?:bacha|bachi|bache|baaki|baki|reh|raha|rahi)\b"
@@ -122,6 +143,20 @@ _TIMER_STATUS = re.compile(
     r")",
     re.I,
 )
+
+
+def _is_timer_status_query(text: str) -> bool:
+    """True when `text` asks about a timer's status rather than asking to create one."""
+    if not _MENTIONS_TIMER.search(text):
+        return False
+    # Explicit creation commands ("Set a timer for 10 minutes to check my alarm",
+    # "Can you set a 5 minute timer?", "Remind me in 5 minutes to check the timer")
+    # must never be hijacked as status queries.
+    if _SET_TIMER_INTENT.search(text):
+        return False
+    return bool(_TIMER_STATUS.search(text) or _TIMER_QUESTION.search(text))
+
+
 _LABEL_STOPWORDS = frozenset(
     {
         "a", "an", "the", "my", "our", "this", "that", "one", "running", "active", "current", "remaining",
@@ -331,8 +366,6 @@ def detect(text: str, apps: dict[str, str] | None = None, timers: int = 0) -> De
         return out
     # Timers first: "start a 25 minute timer" is a timer, not an app called "a 25 minute timer".
     seconds, what = None, None
-    # Reminder payloads ("remind me in 5 minutes to check the timer") are labels, never status queries.
-    status_text = re.split(r"\bremind me in\b", text, maxsplit=1, flags=re.I)[0]
     if _CANCEL_TIMER.search(text) or re.search(r"टाइमर (?:बंद|रद्द|कैंसल) कर", text):
         target = _extract_timer_target(text)
         if not target and (_CANCEL_ALL.search(text) or re.search(r"\b(?:timers|alarms)\b", text, re.I)):
@@ -343,7 +376,7 @@ def detect(text: str, apps: dict[str, str] | None = None, timers: int = 0) -> De
             if timers
             else "(They asked you to cancel a timer, but none is running. Tell them briefly.)"
         )
-    elif _TIMER_STATUS.search(status_text):
+    elif _is_timer_status_query(text):
         target = _extract_timer_target(text)
         out.calls.append(Call("timer.status", "read", "Check the running timer(s)", target))
         out.notes.append(

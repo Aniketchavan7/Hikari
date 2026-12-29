@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from hikari_core.config import Config
@@ -630,3 +631,75 @@ def test_follow_up_creates_one_countdown_only_for_the_same_client(monkeypatch, a
         assert not ask(a, "ten minutes")
         assert len(app.state.hub._timers) == 1
     assert_valid(frames)
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "how many minutes are left on my 10 minute timer",
+        "how much time does my 10 minute timer have left",
+        "when will my 10 minute timer go off",
+        "10 minute ka timer kab khatam hoga",
+        "10 मिनट के टाइमर में कितना समय है",
+    ],
+)
+def test_timer_questions_never_start_a_new_timer(phrase):
+    found = detect(phrase, apps={})
+    assert [c.tool for c in found.calls] == ["timer.status"]
+    assert found.calls[0].args.get("seconds") == 600
+
+
+@pytest.mark.parametrize(
+    ("phrase", "expected_seconds"),
+    [
+        ("Set a timer for 10 minutes to check my alarm", 600),
+        ("10 minute timer to check my alarm", 600),
+        ("Can you set a 5 minute timer?", 300),
+    ],
+)
+def test_set_timer_with_check_or_question_mark_still_sets_timer(phrase, expected_seconds):
+    found = detect(phrase, apps={})
+    assert [c.tool for c in found.calls] == ["timer.set"]
+    assert found.calls[0].args["seconds"] == expected_seconds
+
+
+def test_restore_timers_skips_damaged_entries_and_invalid_utf8(tmp_path, caplog):
+    import json
+    import logging
+    import time
+
+    from hikari_core.server import create_app
+
+    db_path = tmp_path / "memory.sqlite3"
+    timers_file = tmp_path / "timers.json"
+
+    def make_app():
+        cfg = Config(engines="auto", memory=True, memory_db=str(db_path))
+        return create_app(cfg, engines=Engines(stt=MockSTT(), llm=Recorder(), tts=MockTTS()), warmup=False)
+
+    # 1. Non-UTF-8 bytes must not prevent the core from starting
+    timers_file.write_bytes(b"\xff\xfe\x00not-utf8")
+    with caplog.at_level(logging.WARNING, logger="hikari.server"):
+        with TestClient(make_app()) as client:
+            assert not client.app.state.hub._timers
+    assert any("failed to load saved timers" in r.message for r in caplog.records)
+
+    # 2. Bad entries (non-numeric, null, bool, non-dict, NaN) are skipped and logged while valid ones restore
+    caplog.clear()
+    future_end = time.time() + 600
+    payload = [
+        "not-a-dict",
+        {"id": "bad-str", "label": "bad", "seconds": "ten", "ends_at": future_end},
+        {"id": "bad-ends", "label": "bad", "seconds": 60, "ends_at": "never"},
+        {"id": "bad-none", "label": "bad", "seconds": None, "ends_at": future_end},
+        {"id": "bad-bool", "label": "bad", "seconds": True, "ends_at": future_end},
+        {"id": "bad-nan", "label": "bad", "seconds": 60, "ends_at": float("nan")},
+        {"id": "good-1", "label": "pasta", "seconds": 600, "ends_at": future_end},
+    ]
+    timers_file.write_text(json.dumps(payload), encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="hikari.server"):
+        with TestClient(make_app()) as client:
+            restored = client.app.state.hub._timers
+            assert list(restored.keys()) == ["good-1"]
+            assert restored["good-1"].label == "pasta"
+    assert any("skipping" in r.message for r in caplog.records)

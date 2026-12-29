@@ -1113,6 +1113,6 @@ async def test_a_turn_that_fails_after_its_opening_words_still_sends_the_written
             raise LLMError("connection lost")
 
     hub.engines.llm = FailsMidSentence()
-    reply = await CoreClient(url, timeout_s=20).ask_text("is my timer on?")
+    reply = await CoreClient(url, timeout_s=20).ask_text("how is my dinner coming along?")
     assert reply.reason == "error"
     assert reply.text == "Oh, the timer is already running for you"
